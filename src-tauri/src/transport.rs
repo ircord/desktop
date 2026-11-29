@@ -31,6 +31,7 @@ pub struct Transport {
     server: RwLock<Option<(Url, SessionStore)>>,
     requests: Mutex<HashMap<String, oneshot::Sender<()>>>,
     sockets: Mutex<HashMap<String, mpsc::Sender<SocketCommand>>>,
+    pub handoff: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Transport {
@@ -45,6 +46,7 @@ impl Transport {
             server: RwLock::new(None),
             requests: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
+            handoff: Mutex::new(None),
         })
     }
 
@@ -82,7 +84,11 @@ impl Transport {
             .and_then(|(_, session)| session.header())
     }
 
-    fn store_session(&self, server: &Url, headers: &header::HeaderMap) -> Result<(), &'static str> {
+    pub fn store_session(
+        &self,
+        server: &Url,
+        headers: &header::HeaderMap,
+    ) -> Result<(), &'static str> {
         if !headers.contains_key(header::SET_COOKIE) {
             return Ok(());
         }

@@ -6,6 +6,8 @@ fn main() {
         "choose_server",
         "api_request",
         "cancel_request",
+        "browser_sign_in",
+        "cancel_browser_sign_in",
         "speech_request",
         "open_socket",
         "send_socket",
