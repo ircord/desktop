@@ -8,13 +8,14 @@ use crate::transport::{Transport, read_body};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode, header};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 use tauri::{AppHandle, Manager, State, Url, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
+    task::JoinSet,
 };
 
 const PAGE: &str = "/desktop/sign-in";
@@ -26,7 +27,39 @@ const MAX_REQUEST: usize = 8 << 10;
 const MAX_CODE: usize = 64;
 const MAX_RESULT: usize = 1 << 20;
 const CANCELLED: &str = "The sign-in was cancelled.";
+const TOO_LONG: &str = "The sign-in took too long. Try again.";
 const FAILED: &str = "Could not sign in through the browser. Try again.";
+pub const SERVER_CHANGED: &str = "The IRCord server changed. Sign in again.";
+
+/// The cancel handle of the browser sign-in that is waiting, if any. Starting another
+/// sign-in, cancelling, and switching servers each resolve the waiting one's receiver.
+#[derive(Default)]
+pub struct HandoffSlot(Mutex<Option<oneshot::Sender<()>>>);
+
+impl HandoffSlot {
+    pub fn begin(&self) -> oneshot::Receiver<()> {
+        let (cancel, cancelled) = oneshot::channel();
+        if let Some(previous) = self.0.lock().unwrap().replace(cancel) {
+            let _ = previous.send(());
+        }
+        cancelled
+    }
+
+    pub fn cancel(&self) {
+        if let Some(cancel) = self.0.lock().unwrap().take() {
+            let _ = cancel.send(());
+        }
+    }
+
+    /// Called once a sign-in has dropped its receiver. A newer sign-in's handle still
+    /// has its receiver, so it stays in place.
+    pub fn end(&self) {
+        let mut current = self.0.lock().unwrap();
+        if current.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            *current = None;
+        }
+    }
+}
 
 pub struct Secret {
     pub verifier: String,
@@ -51,6 +84,12 @@ impl Secret {
 
 pub fn page(server: &Url, challenge: &str, port: u16) -> Url {
     let mut page = server.join(PAGE).expect("The sign-in page path is valid");
+    // A local server is saved as 127.0.0.1, but browsers refuse passkeys on an IP
+    // address, and a loopback backend uses the relying-party ID `localhost`.
+    if page.scheme() == "http" && page.host_str() == Some("127.0.0.1") {
+        page.set_host(Some("localhost"))
+            .expect("localhost is a valid host");
+    }
     page.query_pairs_mut()
         .append_pair("challenge", challenge)
         .append_pair("port", &port.to_string());
@@ -130,45 +169,56 @@ async fn respond(stream: &mut TcpStream, status: &str, message: &str) {
     let _ = stream.shutdown().await;
 }
 
-// Answers requests on the loopback port until the page delivers the callback.
+// Answers one connection. The callback ends the wait; anything else gets an error page.
+async fn serve(mut stream: TcpStream) -> Option<Result<String, &'static str>> {
+    let head = read_head(&mut stream).await?;
+    let (status, message, result) = match parse_request(&head) {
+        Callback::Code(code) => (
+            "200 OK",
+            "You can close this tab and return to IRCord.",
+            Some(Ok(code)),
+        ),
+        Callback::Cancelled => (
+            "200 OK",
+            "Sign-in was cancelled. You can close this tab.",
+            Some(Err(CANCELLED)),
+        ),
+        Callback::Invalid => ("400 Bad Request", "This sign-in link is invalid.", None),
+        Callback::Other => ("404 Not Found", "Not found.", None),
+    };
+    respond(&mut stream, status, message).await;
+    result
+}
+
+// Answers requests on the loopback port until the page delivers the callback. Each
+// connection is served on its own task, so an idle one can't hold up the callback.
 // Other paths, such as a favicon, get a 404 and the listener keeps waiting.
 async fn wait_for_code(listener: TcpListener) -> Result<String, &'static str> {
+    let mut connections = JoinSet::new();
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let Some(head) = read_head(&mut stream).await else {
-            continue;
-        };
-        match parse_request(&head) {
-            Callback::Code(code) => {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    "You can close this tab and return to IRCord.",
-                )
-                .await;
-                return Ok(code);
-            }
-            Callback::Cancelled => {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    "Sign-in was cancelled. You can close this tab.",
-                )
-                .await;
-                return Err(CANCELLED);
-            }
-            Callback::Invalid => {
-                respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    "This sign-in link is invalid.",
-                )
-                .await
-            }
-            Callback::Other => respond(&mut stream, "404 Not Found", "Not found.").await,
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    connections.spawn(serve(stream));
+                }
+                // Errors such as running out of file handles repeat, so don't spin.
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(Ok(Some(result))) = connections.join_next() => return result,
         }
+    }
+}
+
+// Waits for the callback, a cancel, or the time limit, whichever comes first.
+async fn wait_for_callback(
+    listener: TcpListener,
+    cancelled: oneshot::Receiver<()>,
+    limit: Duration,
+) -> Result<String, &'static str> {
+    tokio::select! {
+        _ = cancelled => Err(CANCELLED),
+        _ = tokio::time::sleep(limit) => Err(TOO_LONG),
+        code = wait_for_code(listener) => code,
     }
 }
 
@@ -189,6 +239,11 @@ pub async fn exchange(
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED => return Err("The sign-in expired. Try again."),
+        StatusCode::CONFLICT => {
+            return Err(
+                "Sign-in is paused while this account's password changes. Try again later.",
+            );
+        }
         StatusCode::TOO_MANY_REQUESTS => {
             return Err("Too many sign-in attempts. Wait a minute and try again.");
         }
@@ -207,7 +262,8 @@ pub async fn exchange(
 }
 
 /// Signs the workspace in through the system browser and resolves with the backend's
-/// `LoginResult`. Starting a new sign-in cancels one that is still waiting.
+/// `LoginResult`. Starting a new sign-in cancels one that is still waiting, and so does
+/// switching servers.
 #[tauri::command]
 pub async fn browser_sign_in(
     app: AppHandle,
@@ -220,10 +276,7 @@ pub async fn browser_sign_in(
         .await
         .map_err(|_| FAILED)?;
     let port = listener.local_addr().map_err(|_| FAILED)?.port();
-    let (cancel, cancelled) = oneshot::channel();
-    if let Some(previous) = transport.handoff.lock().unwrap().replace(cancel) {
-        let _ = previous.send(());
-    }
+    let cancelled = transport.handoff.begin();
     let result = async {
         app.opener()
             .open_url(
@@ -231,34 +284,28 @@ pub async fn browser_sign_in(
                 None::<&str>,
             )
             .map_err(|_| "Could not open your browser.")?;
-        let code = tokio::select! {
-            _ = cancelled => Err(CANCELLED),
-            _ = tokio::time::sleep(WAIT) => Err("The sign-in took too long. Try again."),
-            code = wait_for_code(listener) => code,
-        }?;
+        let code = wait_for_callback(listener, cancelled, WAIT).await?;
+        // A switch just after the code arrived: don't sign in to a server the app left.
+        if !transport.is_selected(&server) {
+            return Err(SERVER_CHANGED);
+        }
         if let Some(main) = app.get_webview_window("main") {
             let _ = main.unminimize();
             let _ = main.set_focus();
         }
         let (headers, result) =
             exchange(&transport.client, &server, &code, &secret.verifier).await?;
-        transport.store_session(&server, &headers)?;
+        transport.store_new_session(&server, &headers)?;
         Ok::<_, &'static str>(result)
     }
     .await;
-    // Leave a newer sign-in's cancel handle in place.
-    let mut current = transport.handoff.lock().unwrap();
-    if current.as_ref().is_some_and(oneshot::Sender::is_closed) {
-        *current = None;
-    }
+    transport.handoff.end();
     result.map_err(str::to_owned)
 }
 
 #[tauri::command]
 pub fn cancel_browser_sign_in(transport: State<'_, Transport>) {
-    if let Some(cancel) = transport.handoff.lock().unwrap().take() {
-        let _ = cancel.send(());
-    }
+    transport.handoff.cancel();
 }
 
 #[cfg(test)]
@@ -282,6 +329,11 @@ mod tests {
 
     #[test]
     fn page_is_on_the_selected_server() {
+        let local = page(&Url::parse("http://127.0.0.1:3000").unwrap(), "c", 1024);
+        assert_eq!(
+            local.as_str(),
+            "http://localhost:3000/desktop/sign-in?challenge=c&port=1024"
+        );
         let server = Url::parse("https://ircord.example:8443").unwrap();
         let url = page(
             &server,
@@ -318,6 +370,15 @@ mod tests {
         assert_eq!(parse_request(""), Callback::Invalid);
     }
 
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    // Fails the test instead of hanging it when the code under test stops answering.
+    async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(LIMIT, future)
+            .await
+            .expect("finished within the test's time limit")
+    }
+
     async fn get(port: u16, target: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         stream
@@ -334,12 +395,20 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let waiting = tokio::spawn(wait_for_code(listener));
-        assert!(get(port, "/favicon.ico").await.starts_with("HTTP/1.1 404"));
-        assert!(get(port, "/callback").await.starts_with("HTTP/1.1 400"));
-        let done = get(port, "/callback?code=one-time").await;
+        assert!(
+            within(get(port, "/favicon.ico"))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            within(get(port, "/callback"))
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        let done = within(get(port, "/callback?code=one-time")).await;
         assert!(done.starts_with("HTTP/1.1 200"));
         assert!(done.contains("return to IRCord"));
-        assert_eq!(waiting.await.unwrap(), Ok("one-time".into()));
+        assert_eq!(within(waiting).await.unwrap(), Ok("one-time".into()));
         // The listener is closed once the code has arrived.
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
@@ -350,11 +419,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let waiting = tokio::spawn(wait_for_code(listener));
         assert!(
-            get(port, "/callback?error=cancelled")
+            within(get(port, "/callback?error=cancelled"))
                 .await
                 .starts_with("HTTP/1.1 200")
         );
-        assert_eq!(waiting.await.unwrap(), Err(CANCELLED));
+        assert_eq!(within(waiting).await.unwrap(), Err(CANCELLED));
     }
 
     // A one-request backend that records the exchange and answers with `response`.
@@ -433,6 +502,74 @@ mod tests {
         assert_eq!(
             exchange(&Client::new(), &server, "used", "verifier").await,
             Err("The sign-in expired. Try again.")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_does_not_hold_up_the_callback() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiting = tokio::spawn(wait_for_code(listener));
+        let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            within(get(port, "/callback?code=one-time"))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(within(waiting).await.unwrap(), Ok("one-time".into()));
+        assert!(started.elapsed() < READ / 2);
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_on_cancel_or_time_limit() {
+        let slot = HandoffSlot::default();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let waiting = tokio::spawn(wait_for_callback(listener, slot.begin(), LIMIT * 2));
+        slot.cancel();
+        assert_eq!(within(waiting).await.unwrap(), Err(CANCELLED));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (_cancel, cancelled) = oneshot::channel();
+        assert_eq!(
+            within(wait_for_callback(
+                listener,
+                cancelled,
+                Duration::from_millis(50)
+            ))
+            .await,
+            Err(TOO_LONG)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_replaces_the_waiting_one() {
+        let slot = HandoffSlot::default();
+        let first = slot.begin();
+        let second = slot.begin();
+        assert_eq!(within(first).await, Ok(()));
+        // The first sign-in finishes after the second began: the second stays cancellable.
+        slot.end();
+        slot.cancel();
+        assert_eq!(within(second).await, Ok(()));
+
+        // A sign-in that finishes on its own clears its handle.
+        let third = slot.begin();
+        drop(third);
+        slot.end();
+        assert!(slot.0.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn exchange_reports_a_paused_sign_in() {
+        let (server, _request) = backend(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/problem+json\r\n\
+             Content-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(
+            exchange(&Client::new(), &server, "code", "verifier").await,
+            Err("Sign-in is paused while this account's password changes. Try again later.")
         );
     }
 }

@@ -1,4 +1,7 @@
-use crate::session::SessionStore;
+use crate::{
+    handoff::{HandoffSlot, SERVER_CHANGED},
+    session::SessionStore,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -24,6 +27,7 @@ const MAX_BODY: usize = 32 << 20;
 const MAX_EVENT: usize = 8 << 20;
 const MAX_COMMAND: usize = 16 << 10;
 const OFFLINE: &str = "Could not reach the IRCord server.";
+const NO_SESSION: &str = "The IRCord server did not start a session. Try again.";
 
 pub struct Transport {
     pub client: Client,
@@ -31,7 +35,7 @@ pub struct Transport {
     server: RwLock<Option<(Url, SessionStore)>>,
     requests: Mutex<HashMap<String, oneshot::Sender<()>>>,
     sockets: Mutex<HashMap<String, mpsc::Sender<SocketCommand>>>,
-    pub handoff: Mutex<Option<oneshot::Sender<()>>>,
+    pub handoff: HandoffSlot,
 }
 
 impl Transport {
@@ -46,7 +50,7 @@ impl Transport {
             server: RwLock::new(None),
             requests: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
-            handoff: Mutex::new(None),
+            handoff: HandoffSlot::default(),
         })
     }
 
@@ -57,10 +61,25 @@ impl Transport {
             .app_local_data_dir()?
             .join("sessions")
             .join(URL_SAFE_NO_PAD.encode(key));
+        self.replace(server, SessionStore::open(path));
+        Ok(())
+    }
+
+    // Everything still working for the previous server stops: requests and sockets
+    // when their senders drop, and a browser sign-in through its cancel handle.
+    fn replace(&self, server: Url, session: SessionStore) {
         self.requests.lock().unwrap().clear();
         self.sockets.lock().unwrap().clear();
-        *self.server.write().unwrap() = Some((server, SessionStore::open(path)));
-        Ok(())
+        self.handoff.cancel();
+        *self.server.write().unwrap() = Some((server, session));
+    }
+
+    pub fn is_selected(&self, server: &Url) -> bool {
+        self.server
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(selected, _)| selected == server)
     }
 
     pub fn server(&self, window: &WebviewWindow) -> Result<Url, &'static str> {
@@ -84,11 +103,7 @@ impl Transport {
             .and_then(|(_, session)| session.header())
     }
 
-    pub fn store_session(
-        &self,
-        server: &Url,
-        headers: &header::HeaderMap,
-    ) -> Result<(), &'static str> {
+    fn store_session(&self, server: &Url, headers: &header::HeaderMap) -> Result<(), &'static str> {
         if !headers.contains_key(header::SET_COOKIE) {
             return Ok(());
         }
@@ -100,6 +115,23 @@ impl Transport {
                 .map_err(|_| "Could not save the IRCord session.")?;
         }
         Ok(())
+    }
+
+    /// Stores the session a sign-in just created, and fails unless one was stored for
+    /// the server that is still selected.
+    pub fn store_new_session(
+        &self,
+        server: &Url,
+        headers: &header::HeaderMap,
+    ) -> Result<(), &'static str> {
+        let mut selected = self.server.write().unwrap();
+        let Some((_, session)) = selected.as_mut().filter(|(current, _)| current == server) else {
+            return Err(SERVER_CHANGED);
+        };
+        session
+            .update(headers)
+            .map_err(|_| "Could not save the IRCord session.")?;
+        session.header().map(|_| ()).ok_or(NO_SESSION)
     }
 
     pub async fn cancellable<T>(
@@ -446,5 +478,50 @@ mod tests {
             assert_eq!(request.headers()[header::ORIGIN], address);
             assert_eq!(request.headers()[header::COOKIE], "ircord_session=test");
         }
+    }
+
+    fn cookie(value: &str) -> header::HeaderMap {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::SET_COOKIE, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn a_browser_sign_in_stores_only_for_the_selected_server() {
+        let folder = tempfile::tempdir().unwrap();
+        let transport = Transport::new().unwrap();
+        let first = Url::parse("https://first.example").unwrap();
+        let second = Url::parse("https://second.example").unwrap();
+        let session = "ircord_session=new.session; Path=/; HttpOnly; Max-Age=600";
+
+        transport.replace(
+            first.clone(),
+            SessionStore::open(folder.path().join("first")),
+        );
+        assert_eq!(
+            transport.store_new_session(&first, &cookie("x=1")),
+            Err(NO_SESSION)
+        );
+        transport
+            .store_new_session(&first, &cookie(session))
+            .unwrap();
+        assert_eq!(
+            transport.session(&first).unwrap(),
+            "ircord_session=new.session"
+        );
+
+        // Switching servers cancels a waiting sign-in and refuses its late session.
+        let mut waiting = transport.handoff.begin();
+        transport.replace(
+            second.clone(),
+            SessionStore::open(folder.path().join("second")),
+        );
+        assert!(waiting.try_recv().is_ok());
+        assert!(!transport.is_selected(&first));
+        assert_eq!(
+            transport.store_new_session(&first, &cookie(session)),
+            Err(SERVER_CHANGED)
+        );
+        assert!(transport.session(&second).is_none());
     }
 }
