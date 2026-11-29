@@ -8,6 +8,8 @@ fn main() {
         "cancel_request",
         "browser_sign_in",
         "cancel_browser_sign_in",
+        "passkey_unlock",
+        "cancel_passkey_unlock",
         "speech_request",
         "open_socket",
         "send_socket",

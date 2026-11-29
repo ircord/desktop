@@ -3,6 +3,12 @@
 // page to send the browser back with a one-time code. The secret never leaves native
 // code: only the exchange request carries it, and the backend refuses a code that was
 // issued for another app's challenge.
+//
+// Adding the app to encrypted chats with a passkey uses the same listener. The web code
+// makes a one-time key pair and passes its public key here; the page seals the passkey's
+// secret to it and returns the sealed bytes with the callback. Native code only carries
+// those bytes: the web code's encryption worker holds the key pair and opens them. See
+// docs/desktop-sign-in.md in the frontend.
 
 use crate::transport::{Transport, read_body};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -19,20 +25,32 @@ use tokio::{
 };
 
 const PAGE: &str = "/desktop/sign-in";
+const UNLOCK_PAGE: &str = "/desktop/unlock";
 const CALLBACK: &str = "/callback";
 const EXCHANGE: &str = "/api/v1/auth/handoff/exchange";
 const WAIT: Duration = Duration::from_secs(5 * 60);
 const READ: Duration = Duration::from_secs(10);
 const MAX_REQUEST: usize = 8 << 10;
 const MAX_CODE: usize = 64;
+// A sealed hand-off (wire.md 12.5): version, HPKE's encapsulated key, and the ciphertext
+// of a 32-byte secret and a credential ID of 1 to 1023 bytes, each with a 2-byte length.
+const MIN_SEALED: usize = 1 + 32 + 2 + 32 + 2 + 1 + 16;
+const MAX_SEALED: usize = 1 + 32 + 2 + 32 + 2 + 1023 + 16;
 const MAX_RESULT: usize = 1 << 20;
 const CANCELLED: &str = "The sign-in was cancelled.";
 const TOO_LONG: &str = "The sign-in took too long. Try again.";
 const FAILED: &str = "Could not sign in through the browser. Try again.";
 pub const SERVER_CHANGED: &str = "The IRCord server changed. Sign in again.";
+const UNLOCK_CANCELLED: &str = "The unlock was cancelled.";
+const UNLOCK_TOO_LONG: &str = "The passkey took too long. Try again.";
+const UNLOCK_FAILED: &str = "Could not use your passkey through the browser. Try again.";
+const UNLOCK_SERVER_CHANGED: &str = "The IRCord server changed. Try again.";
+const BAD_KEY: &str = "The app's encryption key is not valid. Try again.";
+const BAD_RP: &str = "The passkey's domain is not valid.";
 
-/// The cancel handle of the browser sign-in that is waiting, if any. Starting another
-/// sign-in, cancelling, and switching servers each resolve the waiting one's receiver.
+/// The cancel handle of the browser hand-off (sign-in or passkey unlock) that is waiting,
+/// if any. Starting another one, cancelling, and switching servers each resolve the
+/// waiting one's receiver.
 #[derive(Default)]
 pub struct HandoffSlot(Mutex<Option<oneshot::Sender<()>>>);
 
@@ -51,7 +69,7 @@ impl HandoffSlot {
         }
     }
 
-    /// Called once a sign-in has dropped its receiver. A newer sign-in's handle still
+    /// Called once a hand-off has dropped its receiver. A newer hand-off's handle still
     /// has its receiver, so it stays in place.
     pub fn end(&self) {
         let mut current = self.0.lock().unwrap();
@@ -82,29 +100,94 @@ impl Secret {
     }
 }
 
-pub fn page(server: &Url, challenge: &str, port: u16) -> Url {
-    let mut page = server.join(PAGE).expect("The sign-in page path is valid");
+fn page_at(server: &Url, path: &str, query: &[(&str, &str)]) -> Url {
+    let mut page = server
+        .join(path)
+        .expect("The hand-off page paths are valid");
     // A local server is saved as 127.0.0.1, but browsers refuse passkeys on an IP
     // address, and a loopback backend uses the relying-party ID `localhost`.
     if page.scheme() == "http" && page.host_str() == Some("127.0.0.1") {
         page.set_host(Some("localhost"))
             .expect("localhost is a valid host");
     }
-    page.query_pairs_mut()
-        .append_pair("challenge", challenge)
-        .append_pair("port", &port.to_string());
+    page.query_pairs_mut().extend_pairs(query);
     page
+}
+
+/// The sign-in page. The shell signs in without `unlock` and adds itself to encrypted
+/// chats through the unlock page afterwards.
+pub fn page(server: &Url, challenge: &str, port: u16) -> Url {
+    let port = port.to_string();
+    page_at(server, PAGE, &[("challenge", challenge), ("port", &port)])
+}
+
+/// The unlock page, for an app that is signed in already: one passkey prompt, and the
+/// secret sealed to `unlock`. `rp` names the passkeys' relying party when it differs
+/// from the server's host name.
+pub fn unlock_page(server: &Url, port: u16, unlock: &str, rp: Option<&str>) -> Url {
+    let port = port.to_string();
+    let mut query = vec![("port", port.as_str()), ("unlock", unlock)];
+    query.extend(rp.map(|rp| ("rp", rp)));
+    page_at(server, UNLOCK_PAGE, &query)
+}
+
+/// A one-time X25519 public key from the web code: 32 bytes in base64url without
+/// padding, in its one canonical spelling.
+fn check_public_key(key: &str) -> Result<(), &'static str> {
+    match URL_SAFE_NO_PAD.decode(key) {
+        Ok(bytes) if bytes.len() == 32 && key.len() == 43 => Ok(()),
+        _ => Err(BAD_KEY),
+    }
+}
+
+/// A relying-party ID, as the unlock page accepts it.
+fn check_rp(rp: &str) -> Result<(), &'static str> {
+    let valid = (1..=253).contains(&rp.len())
+        && rp.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)
+        });
+    if valid { Ok(()) } else { Err(BAD_RP) }
+}
+
+/// Sealed bytes from the page, in base64url, of a size a hand-off can have. Native code
+/// can't open them; the web code's key pair does, once.
+fn is_sealed(value: &str) -> bool {
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .is_ok_and(|bytes| (MIN_SEALED..=MAX_SEALED).contains(&bytes.len()))
+}
+
+/// What the listener waits for: the sign-in page's code, or the unlock page's sealed
+/// result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    Code,
+    Unlock,
+}
+
+/// What a page sent back: the sign-in page's code, or the unlock page's sealed result.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Delivery {
+    code: Option<String>,
+    unlock: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Callback {
-    Code(String),
+    Delivered(Delivery),
     Cancelled,
     Invalid,
     Other,
 }
 
-fn parse_request(head: &str) -> Callback {
+/// Why the wait ended without a delivery.
+#[derive(Debug, PartialEq, Eq)]
+enum Stopped {
+    Cancelled,
+    TooLong,
+}
+
+fn parse_request(head: &str, expect: Expect) -> Callback {
     let mut parts = head.lines().next().unwrap_or_default().split(' ');
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Callback::Invalid;
@@ -115,18 +198,38 @@ fn parse_request(head: &str) -> Callback {
     if method != "GET" || url.path() != CALLBACK || !target.starts_with('/') {
         return Callback::Other;
     }
-    let mut code = None;
+    let mut delivery = Delivery::default();
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
-            "code" => code = Some(value.into_owned()),
+            "code" => delivery.code = Some(value.into_owned()),
+            "unlock" => delivery.unlock = Some(value.into_owned()),
             "error" => return Callback::Cancelled,
             _ => {}
         }
     }
-    match code {
-        Some(code) if !code.is_empty() && code.len() <= MAX_CODE => Callback::Code(code),
-        _ => Callback::Invalid,
+    // A malformed result is refused, not dropped, so the app never gets less than the
+    // page meant to send without saying so.
+    if delivery
+        .unlock
+        .as_deref()
+        .is_some_and(|unlock| !is_sealed(unlock))
+    {
+        return Callback::Invalid;
     }
+    match expect {
+        Expect::Code => match &delivery.code {
+            Some(code) if !code.is_empty() && code.len() <= MAX_CODE => {}
+            _ => return Callback::Invalid,
+        },
+        Expect::Unlock => {
+            if delivery.unlock.is_none() {
+                return Callback::Invalid;
+            }
+            // The unlock page signs nothing in.
+            delivery.code = None;
+        }
+    }
+    Callback::Delivered(delivery)
 }
 
 async fn read_head(stream: &mut TcpStream) -> Option<String> {
@@ -170,21 +273,31 @@ async fn respond(stream: &mut TcpStream, status: &str, message: &str) {
 }
 
 // Answers one connection. The callback ends the wait; anything else gets an error page.
-async fn serve(mut stream: TcpStream) -> Option<Result<String, &'static str>> {
+async fn serve(mut stream: TcpStream, expect: Expect) -> Option<Result<Delivery, Stopped>> {
     let head = read_head(&mut stream).await?;
-    let (status, message, result) = match parse_request(&head) {
-        Callback::Code(code) => (
+    let (status, message, result) = match (parse_request(&head, expect), expect) {
+        (Callback::Delivered(delivery), _) => (
             "200 OK",
             "You can close this tab and return to IRCord.",
-            Some(Ok(code)),
+            Some(Ok(delivery)),
         ),
-        Callback::Cancelled => (
+        (Callback::Cancelled, Expect::Code) => (
             "200 OK",
             "Sign-in was cancelled. You can close this tab.",
-            Some(Err(CANCELLED)),
+            Some(Err(Stopped::Cancelled)),
         ),
-        Callback::Invalid => ("400 Bad Request", "This sign-in link is invalid.", None),
-        Callback::Other => ("404 Not Found", "Not found.", None),
+        (Callback::Cancelled, Expect::Unlock) => (
+            "200 OK",
+            "Cancelled. You can close this tab.",
+            Some(Err(Stopped::Cancelled)),
+        ),
+        (Callback::Invalid, Expect::Code) => {
+            ("400 Bad Request", "This sign-in link is invalid.", None)
+        }
+        (Callback::Invalid, Expect::Unlock) => {
+            ("400 Bad Request", "This passkey link is invalid.", None)
+        }
+        (Callback::Other, _) => ("404 Not Found", "Not found.", None),
     };
     respond(&mut stream, status, message).await;
     result
@@ -193,13 +306,13 @@ async fn serve(mut stream: TcpStream) -> Option<Result<String, &'static str>> {
 // Answers requests on the loopback port until the page delivers the callback. Each
 // connection is served on its own task, so an idle one can't hold up the callback.
 // Other paths, such as a favicon, get a 404 and the listener keeps waiting.
-async fn wait_for_code(listener: TcpListener) -> Result<String, &'static str> {
+async fn wait_for_delivery(listener: TcpListener, expect: Expect) -> Result<Delivery, Stopped> {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(serve(stream));
+                    connections.spawn(serve(stream, expect));
                 }
                 // Errors such as running out of file handles repeat, so don't spin.
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -212,13 +325,27 @@ async fn wait_for_code(listener: TcpListener) -> Result<String, &'static str> {
 // Waits for the callback, a cancel, or the time limit, whichever comes first.
 async fn wait_for_callback(
     listener: TcpListener,
+    expect: Expect,
     cancelled: oneshot::Receiver<()>,
     limit: Duration,
-) -> Result<String, &'static str> {
+) -> Result<Delivery, Stopped> {
     tokio::select! {
-        _ = cancelled => Err(CANCELLED),
-        _ = tokio::time::sleep(limit) => Err(TOO_LONG),
-        code = wait_for_code(listener) => code,
+        _ = cancelled => Err(Stopped::Cancelled),
+        _ = tokio::time::sleep(limit) => Err(Stopped::TooLong),
+        delivery = wait_for_delivery(listener, expect) => delivery,
+    }
+}
+
+async fn listen() -> Result<(TcpListener, u16), ()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| ())?;
+    let port = listener.local_addr().map_err(|_| ())?.port();
+    Ok((listener, port))
+}
+
+fn focus_main(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.set_focus();
     }
 }
 
@@ -272,29 +399,27 @@ pub async fn browser_sign_in(
 ) -> Result<serde_json::Value, String> {
     let server = transport.server(&window)?;
     let secret = Secret::new()?;
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|_| FAILED)?;
-    let port = listener.local_addr().map_err(|_| FAILED)?.port();
+    let (listener, port) = listen().await.map_err(|_| FAILED)?;
     let cancelled = transport.handoff.begin();
     let result = async {
+        let page = page(&server, &secret.challenge, port);
         app.opener()
-            .open_url(
-                page(&server, &secret.challenge, port).as_str(),
-                None::<&str>,
-            )
+            .open_url(page.as_str(), None::<&str>)
             .map_err(|_| "Could not open your browser.")?;
-        let code = wait_for_callback(listener, cancelled, WAIT).await?;
+        let delivery = wait_for_callback(listener, Expect::Code, cancelled, WAIT)
+            .await
+            .map_err(|stopped| match stopped {
+                Stopped::Cancelled => CANCELLED,
+                Stopped::TooLong => TOO_LONG,
+            })?;
         // A switch just after the code arrived: don't sign in to a server the app left.
         if !transport.is_selected(&server) {
             return Err(SERVER_CHANGED);
         }
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.unminimize();
-            let _ = main.set_focus();
-        }
+        focus_main(&app);
+        let code = delivery.code.as_deref().ok_or(FAILED)?;
         let (headers, result) =
-            exchange(&transport.client, &server, &code, &secret.verifier).await?;
+            exchange(&transport.client, &server, code, &secret.verifier).await?;
         transport.store_new_session(&server, &headers)?;
         Ok::<_, &'static str>(result)
     }
@@ -306,6 +431,60 @@ pub async fn browser_sign_in(
 #[tauri::command]
 pub fn cancel_browser_sign_in(transport: State<'_, Transport>) {
     transport.handoff.cancel();
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Unlocked {
+    unlock: String,
+}
+
+/// Asks a passkey for its secret through the server's unlock page, for an app that is
+/// signed in already, and resolves with `{ unlock }`: the secret sealed to `unlock`, the
+/// web code's one-time public key. `rp` is the passkeys' relying-party ID when it differs
+/// from the server's host name. Starting another unlock cancels one that is still
+/// waiting, and so does switching servers.
+#[tauri::command]
+pub async fn passkey_unlock(
+    app: AppHandle,
+    window: WebviewWindow,
+    transport: State<'_, Transport>,
+    unlock: String,
+    rp: Option<String>,
+) -> Result<Unlocked, String> {
+    let server = transport.server(&window)?;
+    check_public_key(&unlock)?;
+    if let Some(rp) = &rp {
+        check_rp(rp)?;
+    }
+    let (listener, port) = listen().await.map_err(|_| UNLOCK_FAILED)?;
+    let cancelled = transport.unlock.begin();
+    let result = async {
+        let page = unlock_page(&server, port, &unlock, rp.as_deref());
+        app.opener()
+            .open_url(page.as_str(), None::<&str>)
+            .map_err(|_| "Could not open your browser.")?;
+        let delivery = wait_for_callback(listener, Expect::Unlock, cancelled, WAIT)
+            .await
+            .map_err(|stopped| match stopped {
+                Stopped::Cancelled => UNLOCK_CANCELLED,
+                Stopped::TooLong => UNLOCK_TOO_LONG,
+            })?;
+        // The result is only of use against this server's wraps.
+        if !transport.is_selected(&server) {
+            return Err(UNLOCK_SERVER_CHANGED);
+        }
+        focus_main(&app);
+        let unlock = delivery.unlock.ok_or(UNLOCK_FAILED)?;
+        Ok::<_, &'static str>(Unlocked { unlock })
+    }
+    .await;
+    transport.unlock.end();
+    result.map_err(str::to_owned)
+}
+
+#[tauri::command]
+pub fn cancel_passkey_unlock(transport: State<'_, Transport>) {
+    transport.unlock.cancel();
 }
 
 #[cfg(test)]
@@ -325,6 +504,20 @@ mod tests {
         assert_eq!(secret.verifier.len(), 43);
         assert_eq!(secret.challenge.len(), 43);
         assert_ne!(secret.verifier, Secret::new().unwrap().verifier);
+    }
+
+    // A public key and a sealed result of the shapes the pages use.
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    fn sealed(bytes: usize) -> String {
+        URL_SAFE_NO_PAD.encode(vec![7u8; bytes])
+    }
+
+    fn code(code: &str) -> Callback {
+        Callback::Delivered(Delivery {
+            code: Some(code.into()),
+            unlock: None,
+        })
     }
 
     #[test]
@@ -347,9 +540,131 @@ mod tests {
     }
 
     #[test]
+    fn the_unlock_page_carries_the_public_key() {
+        let server = Url::parse("https://ircord.example").unwrap();
+        assert_eq!(
+            unlock_page(&server, 49152, KEY, None).as_str(),
+            format!("https://ircord.example/desktop/unlock?port=49152&unlock={KEY}")
+        );
+        assert_eq!(
+            unlock_page(&server, 49152, KEY, Some("ircord.example")).as_str(),
+            format!(
+                "https://ircord.example/desktop/unlock?port=49152&unlock={KEY}&rp=ircord.example"
+            )
+        );
+        // Passkeys need the local server's host name here too.
+        let local = Url::parse("http://127.0.0.1:3000").unwrap();
+        assert_eq!(
+            unlock_page(&local, 1024, KEY, None).as_str(),
+            format!("http://localhost:3000/desktop/unlock?port=1024&unlock={KEY}")
+        );
+    }
+
+    #[test]
+    fn public_keys_and_relying_parties_are_checked() {
+        assert_eq!(check_public_key(KEY), Ok(()));
+        // 31 and 33 bytes, padding, the standard alphabet, a non-canonical last character.
+        for key in [
+            URL_SAFE_NO_PAD.encode([0u8; 31]),
+            URL_SAFE_NO_PAD.encode([0u8; 33]),
+            format!("{KEY}="),
+            format!("/{}", &KEY[1..]),
+            format!("{}B", &KEY[..42]),
+            String::new(),
+        ] {
+            assert_eq!(check_public_key(&key), Err(BAD_KEY), "{key}");
+        }
+        assert_eq!(check_rp("ircord.example"), Ok(()));
+        assert_eq!(check_rp("localhost"), Ok(()));
+        for rp in [
+            "",
+            "IRCord.example",
+            "ircord.example:443",
+            "a/b",
+            &"a".repeat(254),
+        ] {
+            assert_eq!(check_rp(rp), Err(BAD_RP), "{rp}");
+        }
+    }
+
+    #[test]
+    fn unlock_callbacks_are_parsed() {
+        let request =
+            |target: &str, expect| parse_request(&format!("GET {target} HTTP/1.1\r\n\r\n"), expect);
+        let result = sealed(MIN_SEALED);
+        // The sign-in page sends a code, and a sealed result when the person agreed.
+        assert_eq!(
+            request(&format!("/callback?code=abc&unlock={result}"), Expect::Code),
+            Callback::Delivered(Delivery {
+                code: Some("abc".into()),
+                unlock: Some(result.clone()),
+            })
+        );
+        assert_eq!(request("/callback?code=abc", Expect::Code), code("abc"));
+        assert_eq!(
+            request(&format!("/callback?unlock={result}"), Expect::Code),
+            Callback::Invalid
+        );
+        // The unlock page sends only a sealed result.
+        assert_eq!(
+            request(&format!("/callback?unlock={result}"), Expect::Unlock),
+            Callback::Delivered(Delivery {
+                code: None,
+                unlock: Some(result.clone()),
+            })
+        );
+        assert_eq!(
+            request(
+                &format!("/callback?code=abc&unlock={result}"),
+                Expect::Unlock
+            ),
+            Callback::Delivered(Delivery {
+                code: None,
+                unlock: Some(result.clone()),
+            })
+        );
+        assert_eq!(
+            request("/callback?code=abc", Expect::Unlock),
+            Callback::Invalid
+        );
+        assert_eq!(
+            request("/callback?error=cancelled", Expect::Unlock),
+            Callback::Cancelled
+        );
+        // Results of a size no hand-off has, or not in base64url, are refused.
+        // The sizes of wire.md 12.5, with credential IDs of 1 and 1023 bytes.
+        assert_eq!((MIN_SEALED, MAX_SEALED), (86, 1108));
+        let largest = sealed(MAX_SEALED);
+        assert_eq!(largest.len(), 1478);
+        assert!(matches!(
+            request(&format!("/callback?unlock={largest}"), Expect::Unlock),
+            Callback::Delivered(_)
+        ));
+        for unlock in [
+            sealed(MIN_SEALED - 1),
+            sealed(MAX_SEALED + 1),
+            format!("{result}="),
+            result.replace('_', "/").replace('-', "+") + "+",
+            String::new(),
+        ] {
+            assert_eq!(
+                request(&format!("/callback?unlock={unlock}"), Expect::Unlock),
+                Callback::Invalid,
+                "{unlock}"
+            );
+            assert_eq!(
+                request(&format!("/callback?code=abc&unlock={unlock}"), Expect::Code),
+                Callback::Invalid,
+                "{unlock}"
+            );
+        }
+    }
+
+    #[test]
     fn callback_requests_are_parsed() {
-        let request = |target: &str| parse_request(&format!("GET {target} HTTP/1.1\r\n\r\n"));
-        assert_eq!(request("/callback?code=abc"), Callback::Code("abc".into()));
+        let request =
+            |target: &str| parse_request(&format!("GET {target} HTTP/1.1\r\n\r\n"), Expect::Code);
+        assert_eq!(request("/callback?code=abc"), code("abc"));
         assert_eq!(request("/callback?error=cancelled"), Callback::Cancelled);
         assert_eq!(request("/callback?code=a&error=x"), Callback::Cancelled);
         assert_eq!(request("/callback"), Callback::Invalid);
@@ -364,10 +679,10 @@ mod tests {
             Callback::Other
         );
         assert_eq!(
-            parse_request("POST /callback?code=abc HTTP/1.1\r\n\r\n"),
+            parse_request("POST /callback?code=abc HTTP/1.1\r\n\r\n", Expect::Code),
             Callback::Other
         );
-        assert_eq!(parse_request(""), Callback::Invalid);
+        assert_eq!(parse_request("", Expect::Code), Callback::Invalid);
     }
 
     const LIMIT: Duration = Duration::from_secs(5);
@@ -394,7 +709,7 @@ mod tests {
     async fn listener_waits_for_the_callback() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let waiting = tokio::spawn(wait_for_code(listener));
+        let waiting = tokio::spawn(wait_for_delivery(listener, Expect::Code));
         assert!(
             within(get(port, "/favicon.ico"))
                 .await
@@ -408,7 +723,13 @@ mod tests {
         let done = within(get(port, "/callback?code=one-time")).await;
         assert!(done.starts_with("HTTP/1.1 200"));
         assert!(done.contains("return to IRCord"));
-        assert_eq!(within(waiting).await.unwrap(), Ok("one-time".into()));
+        assert_eq!(
+            within(waiting).await.unwrap(),
+            Ok(Delivery {
+                code: Some("one-time".into()),
+                unlock: None,
+            })
+        );
         // The listener is closed once the code has arrived.
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
@@ -417,13 +738,37 @@ mod tests {
     async fn listener_stops_when_the_page_cancels() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let waiting = tokio::spawn(wait_for_code(listener));
+        let waiting = tokio::spawn(wait_for_delivery(listener, Expect::Code));
         assert!(
             within(get(port, "/callback?error=cancelled"))
                 .await
                 .starts_with("HTTP/1.1 200")
         );
-        assert_eq!(within(waiting).await.unwrap(), Err(CANCELLED));
+        assert_eq!(within(waiting).await.unwrap(), Err(Stopped::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn listener_waits_for_the_sealed_result() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiting = tokio::spawn(wait_for_delivery(listener, Expect::Unlock));
+        // A code alone is not what the unlock page sends.
+        let refused = within(get(port, "/callback?code=one-time")).await;
+        assert!(refused.starts_with("HTTP/1.1 400"));
+        assert!(refused.contains("passkey link is invalid"));
+        let result = sealed(200);
+        let done = within(get(port, &format!("/callback?unlock={result}"))).await;
+        assert!(done.starts_with("HTTP/1.1 200"));
+        assert!(done.contains("return to IRCord"));
+        assert_eq!(
+            within(waiting).await.unwrap(),
+            Ok(Delivery {
+                code: None,
+                unlock: Some(result),
+            })
+        );
+        // One result for each wait: the listener is closed once it arrived.
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     }
 
     // A one-request backend that records the exchange and answers with `response`.
@@ -509,7 +854,7 @@ mod tests {
     async fn an_idle_connection_does_not_hold_up_the_callback() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let waiting = tokio::spawn(wait_for_code(listener));
+        let waiting = tokio::spawn(wait_for_delivery(listener, Expect::Code));
         let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let started = std::time::Instant::now();
         assert!(
@@ -517,7 +862,13 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 200")
         );
-        assert_eq!(within(waiting).await.unwrap(), Ok("one-time".into()));
+        assert_eq!(
+            within(waiting).await.unwrap(),
+            Ok(Delivery {
+                code: Some("one-time".into()),
+                unlock: None,
+            })
+        );
         assert!(started.elapsed() < READ / 2);
     }
 
@@ -525,20 +876,26 @@ mod tests {
     async fn the_wait_ends_on_cancel_or_time_limit() {
         let slot = HandoffSlot::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let waiting = tokio::spawn(wait_for_callback(listener, slot.begin(), LIMIT * 2));
+        let waiting = tokio::spawn(wait_for_callback(
+            listener,
+            Expect::Code,
+            slot.begin(),
+            LIMIT * 2,
+        ));
         slot.cancel();
-        assert_eq!(within(waiting).await.unwrap(), Err(CANCELLED));
+        assert_eq!(within(waiting).await.unwrap(), Err(Stopped::Cancelled));
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (_cancel, cancelled) = oneshot::channel();
         assert_eq!(
             within(wait_for_callback(
                 listener,
+                Expect::Unlock,
                 cancelled,
                 Duration::from_millis(50)
             ))
             .await,
-            Err(TOO_LONG)
+            Err(Stopped::TooLong)
         );
     }
 
