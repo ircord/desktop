@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.11 — 2026-11-29
+
 ### New
 
 - Sign in through your browser, including with a passkey.
