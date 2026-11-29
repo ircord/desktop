@@ -8,6 +8,8 @@
     "allow-check-for-updates",
     "allow-api-request",
     "allow-cancel-request",
+    "allow-browser-sign-in",
+    "allow-cancel-browser-sign-in",
     "allow-speech-request",
     "allow-open-socket",
     "allow-send-socket",

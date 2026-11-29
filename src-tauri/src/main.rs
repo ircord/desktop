@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod handoff;
 mod notifications;
 mod server;
 mod session;
@@ -54,6 +55,7 @@ fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
         "version": app.package_info().version.to_string(),
         "canCheckForUpdates": updates::available(),
         "supportsSpeechService": true,
+        "supportsBrowserSignIn": true,
     });
     let desktop_marker = format!(
         "Object.defineProperty(window, '__IRCordDesktop', {{ value: Object.freeze({marker}) }});"
@@ -234,6 +236,8 @@ fn main() {
             choose_server,
             transport::api_request,
             transport::cancel_request,
+            handoff::browser_sign_in,
+            handoff::cancel_browser_sign_in,
             speech::speech_request,
             transport::open_socket,
             transport::send_socket,

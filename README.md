@@ -28,6 +28,7 @@ On Linux, install the latest Debian package when a new version is available.
 
 Open the app and choose an IRCord server. The suggested address is `https://chat.ircord.com`.
 Select **Check server** to verify the address and see the server’s registration policy. Select **Continue** to sign in.
+To sign in with a passkey, select **Sign in with your browser** on the sign-in screen. IRCord opens your browser at the server, and you return to the app signed in.
 IRCord remembers your server and sign-in between launches. Select **Change IRCord server** from the sign-in screen or your profile menu to switch servers.
 
 ## Build from source

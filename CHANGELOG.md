@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Sign in through your browser, including with a passkey.
+
 ## v0.1.3 — 2026-11-21
 
 ### Fixed
