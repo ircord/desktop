@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Add the app to your encrypted chats with a passkey, through your browser.
+
 ## v0.1.11 — 2026-11-29
 
 ### New

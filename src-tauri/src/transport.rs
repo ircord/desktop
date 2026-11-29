@@ -36,6 +36,7 @@ pub struct Transport {
     requests: Mutex<HashMap<String, oneshot::Sender<()>>>,
     sockets: Mutex<HashMap<String, mpsc::Sender<SocketCommand>>>,
     pub handoff: HandoffSlot,
+    pub unlock: HandoffSlot,
 }
 
 impl Transport {
@@ -51,6 +52,7 @@ impl Transport {
             requests: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             handoff: HandoffSlot::default(),
+            unlock: HandoffSlot::default(),
         })
     }
 
@@ -66,11 +68,13 @@ impl Transport {
     }
 
     // Everything still working for the previous server stops: requests and sockets
-    // when their senders drop, and a browser sign-in through its cancel handle.
+    // when their senders drop, and a browser sign-in or passkey unlock through its cancel
+    // handle.
     fn replace(&self, server: Url, session: SessionStore) {
         self.requests.lock().unwrap().clear();
         self.sockets.lock().unwrap().clear();
         self.handoff.cancel();
+        self.unlock.cancel();
         *self.server.write().unwrap() = Some((server, session));
     }
 
@@ -510,13 +514,16 @@ mod tests {
             "ircord_session=new.session"
         );
 
-        // Switching servers cancels a waiting sign-in and refuses its late session.
+        // Switching servers cancels a waiting sign-in and passkey unlock, and refuses the
+        // sign-in's late session.
         let mut waiting = transport.handoff.begin();
+        let mut unlocking = transport.unlock.begin();
         transport.replace(
             second.clone(),
             SessionStore::open(folder.path().join("second")),
         );
         assert!(waiting.try_recv().is_ok());
+        assert!(unlocking.try_recv().is_ok());
         assert!(!transport.is_selected(&first));
         assert_eq!(
             transport.store_new_session(&first, &cookie(session)),

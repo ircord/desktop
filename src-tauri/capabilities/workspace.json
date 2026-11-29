@@ -10,6 +10,8 @@
     "allow-cancel-request",
     "allow-browser-sign-in",
     "allow-cancel-browser-sign-in",
+    "allow-passkey-unlock",
+    "allow-cancel-passkey-unlock",
     "allow-speech-request",
     "allow-open-socket",
     "allow-send-socket",

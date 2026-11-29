@@ -56,6 +56,7 @@ fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
         "canCheckForUpdates": updates::available(),
         "supportsSpeechService": true,
         "supportsBrowserSignIn": true,
+        "supportsPasskeyUnlock": true,
     });
     let desktop_marker = format!(
         "Object.defineProperty(window, '__IRCordDesktop', {{ value: Object.freeze({marker}) }});"
@@ -238,6 +239,8 @@ fn main() {
             transport::cancel_request,
             handoff::browser_sign_in,
             handoff::cancel_browser_sign_in,
+            handoff::passkey_unlock,
+            handoff::cancel_passkey_unlock,
             speech::speech_request,
             transport::open_socket,
             transport::send_socket,
