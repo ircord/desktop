@@ -48,8 +48,9 @@ const UNLOCK_SERVER_CHANGED: &str = "The IRCord server changed. Try again.";
 const BAD_KEY: &str = "The app's encryption key is not valid. Try again.";
 const BAD_RP: &str = "The passkey's domain is not valid.";
 
-/// The cancel handle of the browser sign-in that is waiting, if any. Starting another
-/// sign-in, cancelling, and switching servers each resolve the waiting one's receiver.
+/// The cancel handle of the browser hand-off (sign-in or passkey unlock) that is waiting,
+/// if any. Starting another one, cancelling, and switching servers each resolve the
+/// waiting one's receiver.
 #[derive(Default)]
 pub struct HandoffSlot(Mutex<Option<oneshot::Sender<()>>>);
 
@@ -68,7 +69,7 @@ impl HandoffSlot {
         }
     }
 
-    /// Called once a sign-in has dropped its receiver. A newer sign-in's handle still
+    /// Called once a hand-off has dropped its receiver. A newer hand-off's handle still
     /// has its receiver, so it stays in place.
     pub fn end(&self) {
         let mut current = self.0.lock().unwrap();
@@ -113,13 +114,11 @@ fn page_at(server: &Url, path: &str, query: &[(&str, &str)]) -> Url {
     page
 }
 
-/// The sign-in page. With `unlock`, the page also offers to add the app to encrypted
-/// chats with a passkey, and seals the passkey's secret to that public key.
-pub fn page(server: &Url, challenge: &str, port: u16, unlock: Option<&str>) -> Url {
+/// The sign-in page. The shell signs in without `unlock` and adds itself to encrypted
+/// chats through the unlock page afterwards.
+pub fn page(server: &Url, challenge: &str, port: u16) -> Url {
     let port = port.to_string();
-    let mut query = vec![("challenge", challenge), ("port", port.as_str())];
-    query.extend(unlock.map(|unlock| ("unlock", unlock)));
-    page_at(server, PAGE, &query)
+    page_at(server, PAGE, &[("challenge", challenge), ("port", &port)])
 }
 
 /// The unlock page, for an app that is signed in already: one passkey prompt, and the
@@ -166,8 +165,7 @@ enum Expect {
     Unlock,
 }
 
-/// What a page sent back. The sign-in page always sends a code and, when the app asked
-/// and the person agreed, a sealed result. The unlock page sends only a sealed result.
+/// What a page sent back: the sign-in page's code, or the unlock page's sealed result.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Delivery {
     code: Option<String>,
@@ -393,26 +391,18 @@ pub async fn exchange(
 /// Signs the workspace in through the system browser and resolves with the backend's
 /// `LoginResult`. Starting a new sign-in cancels one that is still waiting, and so does
 /// switching servers.
-///
-/// With `unlock`, the web code's one-time public key, the page also offers to add the app
-/// to encrypted chats with a passkey. The result then carries the sealed result from the
-/// callback as `unlock`, unless the person declined or no passkey can add devices.
 #[tauri::command]
 pub async fn browser_sign_in(
     app: AppHandle,
     window: WebviewWindow,
     transport: State<'_, Transport>,
-    unlock: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let server = transport.server(&window)?;
-    if let Some(key) = &unlock {
-        check_public_key(key)?;
-    }
     let secret = Secret::new()?;
     let (listener, port) = listen().await.map_err(|_| FAILED)?;
     let cancelled = transport.handoff.begin();
     let result = async {
-        let page = page(&server, &secret.challenge, port, unlock.as_deref());
+        let page = page(&server, &secret.challenge, port);
         app.opener()
             .open_url(page.as_str(), None::<&str>)
             .map_err(|_| "Could not open your browser.")?;
@@ -428,13 +418,9 @@ pub async fn browser_sign_in(
         }
         focus_main(&app);
         let code = delivery.code.as_deref().ok_or(FAILED)?;
-        let (headers, mut result) =
+        let (headers, result) =
             exchange(&transport.client, &server, code, &secret.verifier).await?;
         transport.store_new_session(&server, &headers)?;
-        // Only a result the app asked for: one the app sent no key for opens nothing.
-        if let (Some(_), Some(sealed)) = (&unlock, delivery.unlock) {
-            result["unlock"] = sealed.into();
-        }
         Ok::<_, &'static str>(result)
     }
     .await;
@@ -536,12 +522,7 @@ mod tests {
 
     #[test]
     fn page_is_on_the_selected_server() {
-        let local = page(
-            &Url::parse("http://127.0.0.1:3000").unwrap(),
-            "c",
-            1024,
-            None,
-        );
+        let local = page(&Url::parse("http://127.0.0.1:3000").unwrap(), "c", 1024);
         assert_eq!(
             local.as_str(),
             "http://localhost:3000/desktop/sign-in?challenge=c&port=1024"
@@ -551,7 +532,6 @@ mod tests {
             &server,
             "KW5IU_tOby90GC6BldD8Wj9L6iq3xhrlsh4A_JLbS6Y",
             49152,
-            None,
         );
         assert_eq!(
             url.as_str(),
@@ -560,12 +540,8 @@ mod tests {
     }
 
     #[test]
-    fn pages_carry_the_public_key() {
+    fn the_unlock_page_carries_the_public_key() {
         let server = Url::parse("https://ircord.example").unwrap();
-        assert_eq!(
-            page(&server, "c", 49152, Some(KEY)).as_str(),
-            format!("https://ircord.example/desktop/sign-in?challenge=c&port=49152&unlock={KEY}")
-        );
         assert_eq!(
             unlock_page(&server, 49152, KEY, None).as_str(),
             format!("https://ircord.example/desktop/unlock?port=49152&unlock={KEY}")
@@ -656,6 +632,8 @@ mod tests {
             Callback::Cancelled
         );
         // Results of a size no hand-off has, or not in base64url, are refused.
+        // The sizes of wire.md 12.5, with credential IDs of 1 and 1023 bytes.
+        assert_eq!((MIN_SEALED, MAX_SEALED), (86, 1108));
         let largest = sealed(MAX_SEALED);
         assert_eq!(largest.len(), 1478);
         assert!(matches!(
