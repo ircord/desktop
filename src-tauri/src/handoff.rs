@@ -13,7 +13,7 @@
 // Turning a passkey on from the app (wire.md 12.5.1) uses the unlock page too. The web code
 // asks the server for a hand-off over the app's session and passes its id and the passkey's
 // id here; the page seals the passkey's secret together with the hand-off secret, which the
-// web code keeps and native code never sees.
+// web code keeps and native code only relays.
 
 use crate::transport::{Transport, read_body};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -42,7 +42,7 @@ const MAX_CODE: usize = 64;
 // Version 2, from a turn-on (12.5.1), also carries the 32-byte hand-off secret.
 const MIN_SEALED: usize = 1 + 32 + 2 + 32 + 2 + 1 + 16;
 const MAX_SEALED: usize = 1 + 32 + 2 + 32 + 2 + 1023 + 16;
-const SECRET: usize = 32;
+const HANDOFF_SECRET: usize = 32;
 const MAX_RESULT: usize = 1 << 20;
 const CANCELLED: &str = "The sign-in was cancelled.";
 const TOO_LONG: &str = "The sign-in took too long. Try again.";
@@ -194,6 +194,44 @@ pub fn unlock_page(
     page_at(server, UNLOCK_PAGE, &query)
 }
 
+/// The unlock command's arguments from the web code, by name, so that the two ids of a
+/// turn-on cannot trade places on the way to the page.
+struct UnlockArgs<'a> {
+    unlock: &'a str,
+    rp: Option<&'a str>,
+    handoff: Option<String>,
+    passkey: Option<String>,
+}
+
+/// Checks the unlock command's arguments and builds what it waits for: the unlock page on
+/// `server` with the loopback `port`, and the result that page must send. With `handoff`
+/// and `passkey` that is the turn-on page, which must send a hand-off secret.
+fn unlock_target(
+    server: &Url,
+    port: u16,
+    UnlockArgs {
+        unlock,
+        rp,
+        handoff,
+        passkey,
+    }: UnlockArgs,
+) -> Result<(Url, Expect), &'static str> {
+    check_public_key(unlock)?;
+    if let Some(rp) = rp {
+        check_rp(rp)?;
+    }
+    let turn_on = TurnOn::from_args(handoff, passkey)?;
+    let expect = if turn_on.is_some() {
+        Expect::TurnOn
+    } else {
+        Expect::Unlock
+    };
+    Ok((
+        unlock_page(server, port, unlock, rp, turn_on.as_ref()),
+        expect,
+    ))
+}
+
 /// A one-time X25519 public key from the web code: 32 bytes in base64url without
 /// padding, in its one canonical spelling.
 fn check_public_key(key: &str) -> Result<(), &'static str> {
@@ -219,7 +257,7 @@ fn is_sealed(value: &str, expect: Expect) -> bool {
     URL_SAFE_NO_PAD.decode(value).is_ok_and(|bytes| {
         let secret = match bytes.first() {
             Some(1) if expect != Expect::TurnOn => 0,
-            Some(2) => SECRET,
+            Some(2) => HANDOFF_SECRET,
             _ => return false,
         };
         (MIN_SEALED + secret..=MAX_SEALED + secret).contains(&bytes.len())
@@ -514,7 +552,8 @@ pub struct Unlocked {
 /// from the server's host name. With `handoff` and `passkey`, the page turns that passkey
 /// on instead, and the result is a version 2 hand-off that only the web code, holding the
 /// hand-off secret, can open. Starting another unlock or turn-on cancels one that is still
-/// waiting, and so does switching servers.
+/// waiting, and so does switching servers. A cancelled turn-on rejects with the same
+/// `The unlock was cancelled.` as an unlock, which the web code shows nothing for.
 #[tauri::command]
 pub async fn passkey_unlock(
     app: AppHandle,
@@ -526,20 +565,16 @@ pub async fn passkey_unlock(
     passkey: Option<String>,
 ) -> Result<Unlocked, String> {
     let server = transport.server(&window)?;
-    check_public_key(&unlock)?;
-    if let Some(rp) = &rp {
-        check_rp(rp)?;
-    }
-    let turn_on = TurnOn::from_args(handoff, passkey)?;
-    let expect = if turn_on.is_some() {
-        Expect::TurnOn
-    } else {
-        Expect::Unlock
-    };
     let (listener, port) = listen().await.map_err(|_| UNLOCK_FAILED)?;
+    let args = UnlockArgs {
+        unlock: &unlock,
+        rp: rp.as_deref(),
+        handoff,
+        passkey,
+    };
+    let (page, expect) = unlock_target(&server, port, args)?;
     let cancelled = transport.unlock.begin();
     let result = async {
-        let page = unlock_page(&server, port, &unlock, rp.as_deref(), turn_on.as_ref());
         app.opener()
             .open_url(page.as_str(), None::<&str>)
             .map_err(|_| "Could not open your browser.")?;
@@ -665,12 +700,84 @@ mod tests {
     }
 
     #[test]
+    fn the_unlock_command_opens_the_page_it_waits_for() {
+        let server = Url::parse("https://ircord.example").unwrap();
+        let target = |handoff: Option<&str>, passkey: Option<&str>| {
+            let args = UnlockArgs {
+                unlock: KEY,
+                rp: Some("ircord.example"),
+                handoff: handoff.map(str::to_owned),
+                passkey: passkey.map(str::to_owned),
+            };
+            unlock_target(&server, 49152, args)
+        };
+        let unlock = format!(
+            "https://ircord.example/desktop/unlock?port=49152&unlock={KEY}&rp=ircord.example"
+        );
+        // A passkey id as the server makes them: 24 random bytes in base64url.
+        let passkey = "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6";
+        assert_eq!(
+            target(Some(HANDOFF), Some(passkey)),
+            Ok((
+                Url::parse(&format!("{unlock}&handoff={HANDOFF}&passkey={passkey}")).unwrap(),
+                Expect::TurnOn
+            ))
+        );
+        assert_eq!(
+            target(None, None),
+            Ok((Url::parse(&unlock).unwrap(), Expect::Unlock))
+        );
+        // One id alone, or the two swapped, is refused before any page opens.
+        for (handoff, passkey) in [
+            (Some(HANDOFF), None),
+            (None, Some(passkey)),
+            (Some(passkey), Some(HANDOFF)),
+        ] {
+            assert_eq!(
+                target(handoff, passkey),
+                Err(BAD_TURN_ON),
+                "{handoff:?} {passkey:?}"
+            );
+        }
+        // The key and the relying party are checked as before.
+        let plain = || UnlockArgs {
+            unlock: KEY,
+            rp: None,
+            handoff: None,
+            passkey: None,
+        };
+        assert_eq!(
+            unlock_target(
+                &server,
+                49152,
+                UnlockArgs {
+                    unlock: "key",
+                    ..plain()
+                }
+            ),
+            Err(BAD_KEY)
+        );
+        assert_eq!(
+            unlock_target(
+                &server,
+                49152,
+                UnlockArgs {
+                    rp: Some("IRCord.example"),
+                    ..plain()
+                }
+            ),
+            Err(BAD_RP)
+        );
+    }
+
+    #[test]
     fn hand_off_and_passkey_ids_are_checked() {
         assert_eq!(TurnOn::from_args(None, None), Ok(None));
-        assert!(
-            TurnOn::from_args(Some(HANDOFF.into()), Some("a".repeat(64)))
-                .is_ok_and(|t| t.is_some())
-        );
+        for passkey in ["a".to_owned(), "a".repeat(64)] {
+            assert!(
+                TurnOn::from_args(Some(HANDOFF.into()), Some(passkey)).is_ok_and(|t| t.is_some())
+            );
+        }
         // One without the other, 15 and 17 bytes, padding, the standard alphabet, a
         // non-canonical last character, and passkey ids that are empty, too long or not
         // of the server's alphabet.
@@ -716,7 +823,7 @@ mod tests {
             })
         };
         // The sizes of wire.md 12.5 for version 2, with credential IDs of 1 and 1023 bytes.
-        for bytes in [MIN_SEALED + SECRET, MAX_SEALED + SECRET] {
+        for bytes in [MIN_SEALED + HANDOFF_SECRET, MAX_SEALED + HANDOFF_SECRET] {
             let result = sealed_as(2, bytes);
             let target = format!("/callback?unlock={result}");
             assert_eq!(request(&target, Expect::TurnOn), delivered(&result));
@@ -728,9 +835,9 @@ mod tests {
         for unlock in [
             sealed_as(1, MIN_SEALED),
             sealed_as(1, MAX_SEALED),
-            sealed_as(2, MIN_SEALED + SECRET - 1),
-            sealed_as(2, MAX_SEALED + SECRET + 1),
-            sealed_as(3, MIN_SEALED + SECRET),
+            sealed_as(2, MIN_SEALED + HANDOFF_SECRET - 1),
+            sealed_as(2, MAX_SEALED + HANDOFF_SECRET + 1),
+            sealed_as(3, MIN_SEALED + HANDOFF_SECRET),
             sealed_as(0, MIN_SEALED),
         ] {
             assert_eq!(
@@ -740,7 +847,10 @@ mod tests {
             );
         }
         // Version 1 at version 2's largest size, and unknown versions, are refused anywhere.
-        for unlock in [sealed_as(1, MAX_SEALED + SECRET), sealed_as(3, MIN_SEALED)] {
+        for unlock in [
+            sealed_as(1, MAX_SEALED + HANDOFF_SECRET),
+            sealed_as(3, MIN_SEALED),
+        ] {
             assert_eq!(
                 request(&format!("/callback?unlock={unlock}"), Expect::Unlock),
                 Callback::Invalid,

@@ -47,18 +47,27 @@ fn setup_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
-    let origin = server.origin().ascii_serialization();
-    let marker = serde_json::json!({
+/// What the web code learns about the shell (`window.__IRCordDesktop`).
+fn desktop_marker(origin: &str, version: &str, can_check_for_updates: bool) -> serde_json::Value {
+    serde_json::json!({
         "serverOrigin": origin,
         "titleBar": TITLE_BAR,
-        "version": app.package_info().version.to_string(),
-        "canCheckForUpdates": updates::available(),
+        "version": version,
+        "canCheckForUpdates": can_check_for_updates,
         "supportsSpeechService": true,
         "supportsBrowserSignIn": true,
         "supportsPasskeyUnlock": true,
         "supportsPasskeyTurnOn": true,
-    });
+    })
+}
+
+fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
+    let origin = server.origin().ascii_serialization();
+    let marker = desktop_marker(
+        &origin,
+        &app.package_info().version.to_string(),
+        updates::available(),
+    );
     let desktop_marker = format!(
         "Object.defineProperty(window, '__IRCordDesktop', {{ value: Object.freeze({marker}) }});"
     );
@@ -275,4 +284,27 @@ fn main() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_marker_tells_the_web_code_what_the_shell_supports() {
+        let marker = desktop_marker("https://ircord.example", "1.2.3", false);
+        assert_eq!(
+            marker,
+            serde_json::json!({
+                "serverOrigin": "https://ircord.example",
+                "titleBar": TITLE_BAR,
+                "version": "1.2.3",
+                "canCheckForUpdates": false,
+                "supportsSpeechService": true,
+                "supportsBrowserSignIn": true,
+                "supportsPasskeyUnlock": true,
+                "supportsPasskeyTurnOn": true,
+            })
+        );
+    }
 }
