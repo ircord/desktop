@@ -5,6 +5,7 @@
 ### New
 
 - Add the app to your encrypted chats with a passkey, through your browser.
+- Let a passkey add devices to your encrypted chats from the app, through your browser.
 
 ## v0.1.11 — 2026-11-29
 

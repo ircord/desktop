@@ -57,6 +57,7 @@ fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
         "supportsSpeechService": true,
         "supportsBrowserSignIn": true,
         "supportsPasskeyUnlock": true,
+        "supportsPasskeyTurnOn": true,
     });
     let desktop_marker = format!(
         "Object.defineProperty(window, '__IRCordDesktop', {{ value: Object.freeze({marker}) }});"
