@@ -96,8 +96,8 @@ fn open_window(app: &AppHandle, server: &Url) -> tauri::Result<()> {
                 let mut directives: std::collections::HashMap<String, CspDirectiveSources> =
                     Csp::Policy(policy.to_owned()).into();
                 if let Some(connections) = directives.get_mut("connect-src") {
-                    connections.push(&format!("{voice_websocket}/voice/"));
-                    connections.push(&format!("{voice_http}/voice/"));
+                    connections.push(format!("{voice_websocket}/voice/"));
+                    connections.push(format!("{voice_http}/voice/"));
                     if let Ok(value) = HeaderValue::from_str(&Csp::from(directives).to_string()) {
                         *header = value;
                     }
