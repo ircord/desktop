@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.18 — 2026-12-14
+
 ### New
 
 - Use your microphone in IRCord voice channels.
